@@ -5104,6 +5104,56 @@ class GatewayRunner:
 
         await adapter.send(source.chat_id, content, metadata=metadata)
 
+    def _get_relay_attachment_for_event(self, event: MessageEvent):
+        """Return active terminal relay attachment for an event, if any."""
+        try:
+            from gateway.relay_registry import get_attachment
+        except Exception:
+            return None
+        source = event.source
+        session_key = self._session_key_for_source(source)
+        return get_attachment(session_key)
+
+    def _forward_event_to_relay(self, event: MessageEvent, attachment, *, observe_only: bool = False, reason: str | None = None):
+        """Queue an inbound platform event for an attached terminal relay."""
+        try:
+            from gateway.relay_queue import enqueue_event
+        except Exception:
+            return None
+        session_key = str(attachment.get("session_key") or "") or self._session_key_for_source(event.source)
+        enqueue_event(
+            session_key=session_key,
+            event=event,
+            relay_id=str(attachment.get("relay_id", "")),
+            observe_only=observe_only,
+            reason=reason,
+        )
+        return "observed" if observe_only else "forwarded"
+
+    def _observe_relay_event(self, event: MessageEvent, *, reason: str | None = None):
+        """Mirror a platform event into live relay UI without agent dispatch.
+
+        This is used by platform adapters before their normal trigger filters
+        drop a message (for example Telegram group chatter that does not
+        mention the bot). Lookup is chat-scoped so a relay attached to the
+        group sees the whole Telegram conversation, not only the per-user
+        session bucket currently attached.
+        """
+        try:
+            from gateway.relay_registry import get_attachment_for_chat
+        except Exception:
+            return None
+        source = event.source
+        platform = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
+        attachment = get_attachment_for_chat(
+            platform=platform,
+            chat_id=str(source.chat_id),
+            thread_id=getattr(source, "thread_id", None),
+        )
+        if not attachment:
+            return None
+        return self._forward_event_to_relay(event, attachment, observe_only=True, reason=reason)
+
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """
         Handle an incoming message from any platform.
@@ -5217,6 +5267,20 @@ class GatewayRunner:
         # Otherwise control/session commands like /new or /help get silently
         # consumed as update answers instead of being dispatched normally.
         _quick_key = self._session_key_for_source(source)
+        _attachment = self._get_relay_attachment_for_event(event)
+        if _attachment:
+            # Live relay is an operator monitor, not a hard takeover of the
+            # Telegram/gateway dispatch path. Queue the event for the live UI as
+            # observe-only and keep processing it normally so a stalled live
+            # terminal cannot make Telegram appear stuck.
+            self._forward_event_to_relay(
+                event,
+                _attachment,
+                observe_only=True,
+                reason="gateway_dispatch",
+            )
+        else:
+            self._observe_relay_event(event, reason="gateway_dispatch")
         _update_prompts = getattr(self, "_update_prompt_pending", {})
         if _update_prompts.get(_quick_key):
             raw = (event.text or "").strip()
@@ -14603,15 +14667,14 @@ class GatewayRunner:
                 try:
                     from agent.title_generator import maybe_auto_title
                     all_msgs = result_holder[0].get("messages", []) if result_holder[0] else []
-                    # Route title-generation failures through the agent's
-                    # user-visible warning channel so a depleted auxiliary
-                    # provider doesn't silently leave sessions untitled
-                    # (issue #15775).
-                    _title_failure_cb = getattr(
-                        agent, "_emit_auxiliary_failure", None
-                    )
+                    # Title generation is a non-critical background nicety.
+                    # In gateways, surfacing its auxiliary LLM failures into
+                    # the chat pollutes user conversations when the title
+                    # backend is flaky.  Keep failures logged by
+                    # agent.title_generator.generate_title(), but do not send
+                    # a user-visible warning for this side path.
                     maybe_auto_title_kwargs = {
-                        "failure_callback": _title_failure_cb,
+                        "failure_callback": None,
                         "main_runtime": {
                             "model": getattr(agent, "model", None),
                             "provider": getattr(agent, "provider", None),

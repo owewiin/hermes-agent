@@ -1501,6 +1501,432 @@ def cmd_gateway(args):
     gateway_command(args)
 
 
+def cmd_relay(args):
+    """Manage Telegram terminal relay attachments."""
+    from hermes_cli import relay as relay_cli
+
+    action = getattr(args, "relay_action", None) or "status"
+    if action == "status":
+        rows = relay_cli.get_status()
+        if not rows:
+            print("No active relay attachments.")
+            return
+        print("\nRelay attachments:")
+        for row in rows:
+            print(
+                f"- {row.get('platform')}:{row.get('chat_id')} -> {row.get('session_key')} "
+                f"(relay_id={row.get('relay_id')}, state={row.get('state')})"
+            )
+        print()
+        return
+
+    if action == "attach":
+        target = getattr(args, "target", "")
+        relay_id = getattr(args, "relay_id", None) or f"relay_{os.getpid()}"
+        record = relay_cli.attach_target(target, relay_id=relay_id)
+        print(
+            f"Attached {record.get('platform')}:{record.get('chat_id')} "
+            f"to session {record.get('session_key')} (relay_id={record.get('relay_id')})"
+        )
+        return
+
+    if action == "detach":
+        target = getattr(args, "target", "")
+        removed = relay_cli.detach_target(target)
+        if removed:
+            print(f"Detached relay target: {target}")
+        else:
+            print(f"No relay attachment found for: {target}")
+        return
+
+    if action == "poll":
+        target = getattr(args, "target", "")
+        items = relay_cli.poll_target(target)
+        if not items:
+            print("No pending relay messages.")
+            return
+        print(f"\nPending relay messages for {target}:")
+        for item in items:
+            print(f"- {item.get('timestamp')} | {item.get('content')}")
+        print()
+        return
+
+    if action == "jobs":
+        target = getattr(args, "target", None)
+        snapshot = relay_cli.collect_jobs_status(target=target)
+        print("\nRelay Jobs")
+        print("----------")
+        gateway = snapshot.get("gateway", {})
+        relay = snapshot.get("relay", {})
+        telegram = snapshot.get("telegram", {})
+        cron = snapshot.get("cron", {})
+        sessions = snapshot.get("sessions", {})
+        services = gateway.get("services") or []
+        print(f"Gateway:  services={', '.join(services) if services else 'unknown'}  processes={gateway.get('process_count', 0)}")
+        pending = relay.get("target_pending_count")
+        pending_text = "unknown" if pending is None else str(pending)
+        if relay.get("target_error"):
+            pending_text = f"error: {relay.get('target_error')}"
+        print(f"Relay:    attachments={relay.get('attachment_count', 0)}  pending={pending_text}")
+        print(f"Telegram: ESTAB={telegram.get('established_count', 0)}  other={telegram.get('other_connection_count', 0)}")
+        print(f"Cron:     {cron.get('summary') or 'unknown'}")
+        print(f"Sessions: active={sessions.get('active_count', 0)}")
+        print()
+        return
+
+    if action == "live":
+        import threading
+
+        from hermes_cli.relay_ui import (
+            RelayLiveUI,
+            init_relay_skin_from_config,
+            relay_history_file,
+            relay_prompt_fragments,
+            relay_prompt_style,
+        )
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.history import FileHistory
+        from prompt_toolkit.patch_stdout import patch_stdout
+
+        _require_tty("relay live")
+        init_relay_skin_from_config()
+        target = getattr(args, "target", "")
+        poll_interval = float(getattr(args, "poll_interval", 1.0) or 1.0)
+        transcript_path = relay_cli.transcript_path_for_target(target)
+        relay_id = getattr(args, "relay_id", None) or f"relay_{os.getpid()}"
+        observe_only = bool(getattr(args, "observe", False))
+        jobs_enabled = bool(getattr(args, "jobs", False))
+        jobs_interval = max(5.0, float(getattr(args, "jobs_interval", 15.0) or 15.0))
+        last_jobs_at = 0.0
+        if observe_only:
+            attachment = relay_cli.get_attachment_target(target)
+        else:
+            attachment = relay_cli.attach_target(target, relay_id=relay_id)
+
+        ui = RelayLiveUI(target=target, transcript_path=transcript_path, relay_id=relay_id)
+        ui.header(attachment=attachment, observe_only=observe_only)
+
+        seen_lines = 0
+        last_queue_error_at = 0.0
+        queue_error_cooldown = max(10.0, min(60.0, poll_interval * 10.0))
+        if transcript_path.exists():
+            try:
+                seen_lines = len(transcript_path.read_text(encoding="utf-8", errors="ignore").splitlines())
+            except Exception:
+                seen_lines = 0
+
+        stop_event = threading.Event()
+        state_lock = threading.Lock()
+
+        def _heartbeat_loop() -> None:
+            """Keep ownership fresh even when an agent turn is slow or blocked."""
+            while not stop_event.wait(max(1.0, min(poll_interval, 5.0))):
+                if observe_only:
+                    continue
+                try:
+                    current = relay_cli.get_attachment_target(target, stale_after_seconds=0)
+                    if relay_cli.attachment_owned_by(current, relay_id):
+                        relay_cli.heartbeat_target(target)
+                except Exception:
+                    # Heartbeat is best-effort; the poll loop will surface processing errors.
+                    pass
+
+        def _render_new_transcript_lines() -> None:
+            nonlocal seen_lines
+            if not transcript_path.exists():
+                return
+            try:
+                lines = transcript_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            except Exception:
+                lines = []
+            for raw in lines[seen_lines:]:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    item = json.loads(raw)
+                except Exception:
+                    continue
+                role = item.get("role")
+                if role == "user":
+                    ui.user(str(item.get("content", "")), source="TG")
+                elif role == "assistant":
+                    ui.assistant(str(item.get("content", "")))
+            seen_lines = len(lines)
+
+        def _tick_once() -> None:
+            nonlocal attachment, seen_lines, last_queue_error_at, last_jobs_at
+            attachment = relay_cli.get_attachment_target(target)
+            owned_attachment = attachment if relay_cli.attachment_owned_by(attachment, relay_id) else None
+            if owned_attachment:
+                now = _time.monotonic()
+                if last_queue_error_at and now - last_queue_error_at < queue_error_cooldown:
+                    relay_cli.heartbeat_target(target)
+                    return
+                try:
+                    processed = relay_cli.process_queued_messages_for_target(target)
+                    last_queue_error_at = 0.0
+                except Exception as exc:
+                    last_queue_error_at = _time.monotonic()
+                    ui.error(f"Relay processing failed: {exc}")
+                    processed = []
+                for item in processed:
+                    event_payload = item.get("event") or {}
+                    source_label = event_payload.get("source_user_name") or "TG"
+                    if item.get("observed"):
+                        source_label = f"TG:{source_label}"
+                    ui.user(str(event_payload.get("content", "")), source=str(source_label))
+                    if item.get("response"):
+                        ui.assistant(str(item["response"]))
+                relay_cli.heartbeat_target(target)
+                if transcript_path.exists():
+                    try:
+                        seen = len(transcript_path.read_text(encoding="utf-8", errors="ignore").splitlines())
+                    except Exception:
+                        seen = None
+                    if seen is not None:
+                        seen_lines = seen
+            else:
+                _render_new_transcript_lines()
+            if jobs_enabled:
+                now = _time.monotonic()
+                if now - last_jobs_at >= jobs_interval:
+                    last_jobs_at = now
+                    try:
+                        ui.jobs_dashboard(relay_cli.collect_jobs_status(target=target))
+                    except Exception as exc:
+                        ui.error(f"Relay jobs refresh failed: {exc}")
+
+        def _poll_loop() -> None:
+            while not stop_event.wait(poll_interval):
+                with state_lock:
+                    _tick_once()
+
+        heartbeat_thread = threading.Thread(target=_heartbeat_loop, name="relay-live-heartbeat", daemon=True)
+        heartbeat_thread.start()
+        poll_thread = threading.Thread(target=_poll_loop, name="relay-live-poll", daemon=True)
+        poll_thread.start()
+        history_file = relay_history_file(target)
+        session = PromptSession(
+            history=FileHistory(str(history_file)),
+            style=relay_prompt_style(),
+        )
+        try:
+            with patch_stdout():
+                while True:
+                    try:
+                        text = session.prompt(relay_prompt_fragments(relay_id))
+                    except EOFError:
+                        break
+                    stripped = text.strip()
+                    if stripped in {"/quit", "/exit"}:
+                        return
+                    if not stripped:
+                        continue
+                    with state_lock:
+                        attachment = relay_cli.get_attachment_target(target)
+                        owned_attachment = attachment if relay_cli.attachment_owned_by(attachment, relay_id) else None
+                        if stripped == "/jobs" or stripped.startswith("/jobs "):
+                            parts = stripped.split(maxsplit=1)
+                            subcommand = parts[1].strip().lower() if len(parts) > 1 else "show"
+                            if subcommand in {"on", "enable", "start"}:
+                                jobs_enabled = True
+                                ui.success(f"Relay jobs auto display enabled every {jobs_interval:.0f}s")
+                                ui.jobs_dashboard(relay_cli.collect_jobs_status(target=target))
+                            elif subcommand in {"off", "disable", "stop"}:
+                                jobs_enabled = False
+                                ui.success("Relay jobs auto display disabled")
+                            elif subcommand == "status":
+                                ui.status(f"Relay jobs auto display: {'on' if jobs_enabled else 'off'}")
+                            elif subcommand in {"show", "now"}:
+                                ui.jobs_dashboard(relay_cli.collect_jobs_status(target=target))
+                            else:
+                                ui.warning("Usage: /jobs [on|off|status|show]")
+                            continue
+                        if stripped == "/status":
+                            if owned_attachment:
+                                mode = "attached"
+                            elif attachment:
+                                mode = f"observe (attached by {attachment.get('relay_id')})"
+                            else:
+                                mode = "observe"
+                            ui.status(f"Mode: {mode}")
+                            continue
+                        if stripped == "/attach":
+                            record = relay_cli.attach_target(target, relay_id=relay_id)
+                            attachment = record
+                            ui.success(f"Attached to {target} ({record.get('session_key')})")
+                            continue
+                        if stripped == "/detach":
+                            current_attachment = relay_cli.get_attachment_target(target)
+                            if relay_cli.attachment_owned_by(current_attachment, relay_id):
+                                removed = relay_cli.detach_target(target)
+                                if removed:
+                                    ui.success(f"Detached relay target: {target}")
+                                else:
+                                    ui.warning(f"No relay attachment found for: {target}")
+                            elif current_attachment:
+                                ui.warning("Another relay currently owns this attachment. Use /attach to take over first.")
+                            else:
+                                ui.warning(f"No relay attachment found for: {target}")
+                            continue
+                        if stripped.startswith("/reply "):
+                            message = stripped[len("/reply "):].strip()
+                            if not message:
+                                ui.warning("Usage: /reply <message>")
+                                continue
+                            result = relay_cli.reply_target(target, message)
+                            if result.get("success"):
+                                ui.user(message)
+                            else:
+                                ui.raw_json(result)
+                            continue
+                        if owned_attachment:
+                            ui.user(text)
+                            try:
+                                response = relay_cli.run_agent_turn_for_target(target, text)
+                                if response:
+                                    send_result = relay_cli.reply_target(target, response)
+                                    if send_result.get("success"):
+                                        ui.assistant(response)
+                                    else:
+                                        ui.raw_json(send_result)
+                                else:
+                                    ui.assistant("")
+                            except Exception as exc:
+                                ui.error(f"Relay processing failed: {exc}")
+                        else:
+                            ui.warning("Observe mode: type /attach to take over, or /reply <msg> to send one manual message.")
+        except KeyboardInterrupt:
+            ui.status("Relay live stopped.")
+            return
+        finally:
+            stop_event.set()
+            poll_thread.join(timeout=2)
+            attachment = relay_cli.get_attachment_target(target)
+            if relay_cli.attachment_owned_by(attachment, relay_id):
+                relay_cli.detach_target(target)
+        return
+
+    if action == "watch":
+        import select
+
+        _require_tty("relay watch")
+        target = getattr(args, "target", "")
+        poll_interval = float(getattr(args, "poll_interval", 1.0) or 1.0)
+        transcript_path = relay_cli.transcript_path_for_target(target)
+        print(f"Watching {target} via {transcript_path}", flush=True)
+        print("Telegram keeps talking to bot normally. Press Enter, /quit, /exit, or Ctrl+C to stop.", flush=True)
+        seen_lines = 0
+        if transcript_path.exists():
+            try:
+                seen_lines = len(transcript_path.read_text(encoding="utf-8", errors="ignore").splitlines())
+            except Exception:
+                seen_lines = 0
+        try:
+            while True:
+                if transcript_path.exists():
+                    try:
+                        lines = transcript_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    except Exception:
+                        lines = []
+                    for raw in lines[seen_lines:]:
+                        raw = raw.strip()
+                        if not raw:
+                            continue
+                        try:
+                            item = json.loads(raw)
+                        except Exception:
+                            continue
+                        role = item.get("role")
+                        if role == "user":
+                            print(f"TG> {item.get('content', '')}", flush=True)
+                        elif role == "assistant":
+                            print(f"BOT> {item.get('content', '')}", flush=True)
+                    seen_lines = len(lines)
+                ready, _, _ = select.select([sys.stdin], [], [], poll_interval)
+                if not ready:
+                    continue
+                line = sys.stdin.readline()
+                if line == "":
+                    break
+                if line.strip() in {"", "/quit", "/exit"}:
+                    return
+        except KeyboardInterrupt:
+            print("\nRelay watch stopped.")
+            return
+        return
+
+    if action == "chat":
+        import select
+
+        _require_tty("relay chat")
+        target = getattr(args, "target", "")
+        poll_interval = float(getattr(args, "poll_interval", 1.0) or 1.0)
+        relay_id = getattr(args, "relay_id", None) or f"relay_{os.getpid()}"
+        attachment = relay_cli.attach_target(target, relay_id=relay_id)
+        print(f"Attached to {target} ({attachment.get('session_key')})")
+        print("Type messages and press Enter to reply. /detach to exit relay chat.")
+        try:
+            while True:
+                try:
+                    processed = relay_cli.process_queued_messages_for_target(target)
+                except Exception as exc:
+                    print(f"Relay processing failed: {exc}")
+                    processed = []
+                for item in processed:
+                    print(f"TG> {item['event'].get('content', '')}")
+                    if item.get("response"):
+                        print(f"BOT> {item['response']}")
+                relay_cli.heartbeat_target(target)
+                ready, _, _ = select.select([sys.stdin], [], [], poll_interval)
+                if not ready:
+                    continue
+                line = sys.stdin.readline()
+                if line == "":
+                    break
+                text = line.rstrip("\n")
+                if not text:
+                    continue
+                if text.strip() in {"/detach", "/exit", "/quit"}:
+                    relay_cli.detach_target(target)
+                    print(f"Detached relay target: {target}")
+                    return
+                print(f"You> {text}")
+                try:
+                    response = relay_cli.run_agent_turn_for_target(target, text)
+                    if response:
+                        send_result = relay_cli.reply_target(target, response)
+                        if send_result.get("success"):
+                            print(f"BOT> {response}")
+                        else:
+                            print(json.dumps(send_result, ensure_ascii=False))
+                    else:
+                        print("BOT> (No response generated)")
+                except Exception as exc:
+                    print(f"Relay processing failed: {exc}")
+        except KeyboardInterrupt:
+            print("\nRelay chat stopped.")
+            return
+        finally:
+            attachment = relay_cli.get_attachment_target(target)
+            if relay_cli.attachment_owned_by(attachment, relay_id):
+                relay_cli.detach_target(target)
+        return
+
+    if action == "reply":
+        target = getattr(args, "target", "")
+        message = getattr(args, "message", "")
+        result = relay_cli.reply_target(target, message)
+        if result.get("success"):
+            print(f"Replied to {target}")
+        else:
+            print(json.dumps(result, ensure_ascii=False))
+        return
+
+    raise SystemExit(f"Unknown relay action: {action}")
+
+
 def cmd_whatsapp(args):
     """Set up WhatsApp: choose mode, configure, install bridge, pair via QR."""
     _require_tty("whatsapp")
@@ -9217,6 +9643,53 @@ def main():
 
     gateway_parser.set_defaults(func=cmd_gateway)
 
+    # =========================================================================
+    # relay command
+    # =========================================================================
+    relay_parser = subparsers.add_parser(
+        "relay",
+        help="Manage Telegram terminal relay attachments",
+        description="Attach or inspect a Telegram session for terminal relay mode",
+    )
+    relay_subparsers = relay_parser.add_subparsers(dest="relay_action")
+
+    relay_attach = relay_subparsers.add_parser("attach", help="Attach a Telegram session to terminal relay")
+    relay_attach.add_argument("target", help="Target in platform:chat_id form, e.g. telegram:5580604799")
+    relay_attach.add_argument("--relay-id", dest="relay_id", help="Optional explicit relay id")
+
+    relay_detach = relay_subparsers.add_parser("detach", help="Detach a Telegram session from terminal relay")
+    relay_detach.add_argument("target", help="Target in platform:chat_id form, e.g. telegram:5580604799")
+
+    relay_poll = relay_subparsers.add_parser("poll", help="Show queued inbound relay messages")
+    relay_poll.add_argument("target", help="Target in platform:chat_id form, e.g. telegram:5580604799")
+
+    relay_watch = relay_subparsers.add_parser("watch", help="Passively watch a Telegram session while bot keeps replying normally")
+    relay_watch.add_argument("target", help="Target in platform:chat_id form, e.g. telegram:5580604799")
+    relay_watch.add_argument("--poll-interval", type=float, default=1.0, help="Seconds between transcript polls")
+
+    relay_live = relay_subparsers.add_parser("live", help="Unified live Telegram session: observe continuously and attach/detach from the same terminal")
+    relay_live.add_argument("target", help="Target in platform:chat_id form, e.g. telegram:5580604799")
+    relay_live.add_argument("--relay-id", dest="relay_id", help="Optional explicit relay id")
+    relay_live.add_argument("--observe", action="store_true", help="Start without taking ownership; use /attach later to take over")
+    relay_live.add_argument("--poll-interval", type=float, default=1.0, help="Seconds between transcript/queue polls")
+    relay_live.add_argument("--jobs", action="store_true", help="Start with relay jobs dashboard auto display enabled")
+    relay_live.add_argument("--jobs-interval", type=float, default=15.0, help="Seconds between automatic /jobs dashboard refreshes")
+
+    relay_jobs = relay_subparsers.add_parser("jobs", help="Show read-only relay/gateway background status dashboard")
+    relay_jobs.add_argument("target", nargs="?", help="Optional target in platform:chat_id form, e.g. telegram:5580604799")
+
+    relay_chat = relay_subparsers.add_parser("chat", help="Interactive relay chat loop for an attached target")
+    relay_chat.add_argument("target", help="Target in platform:chat_id form, e.g. telegram:5580604799")
+    relay_chat.add_argument("--relay-id", dest="relay_id", help="Optional explicit relay id")
+    relay_chat.add_argument("--poll-interval", dest="poll_interval", type=float, default=1.0, help="Polling interval in seconds (default: 1.0)")
+
+    relay_reply = relay_subparsers.add_parser("reply", help="Send a reply back through the attached relay target")
+    relay_reply.add_argument("target", help="Target in platform:chat_id form, e.g. telegram:5580604799")
+    relay_reply.add_argument("message", help="Message text to send back to Telegram")
+
+    relay_subparsers.add_parser("status", help="Show active relay attachments")
+    relay_parser.set_defaults(func=cmd_relay)
+    
     # =========================================================================
     # setup command
     # =========================================================================

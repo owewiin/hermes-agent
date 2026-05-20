@@ -189,6 +189,55 @@ from utils import atomic_json_write, base_url_host_matches, base_url_hostname, e
 from hermes_cli.config import cfg_get
 
 
+_CONTEXT_COMPACTION_MARKER = "[CONTEXT COMPACTION"
+_INTERNAL_TODO_SNAPSHOT_MARKER = "[INTERNAL TODO SNAPSHOT"
+
+
+def _message_content_text_for_routing(message: Dict[str, Any]) -> str:
+    """Best-effort text view used only for internal-message placement checks."""
+    content = message.get("content")
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "\n".join(parts)
+    return str(content)
+
+
+def _is_internal_context_message(message: Dict[str, Any]) -> bool:
+    """Return True for synthetic compaction/todo messages, not real user asks."""
+    text = _message_content_text_for_routing(message).lstrip()
+    return text.startswith(_CONTEXT_COMPACTION_MARKER) or text.startswith(_INTERNAL_TODO_SNAPSHOT_MARKER)
+
+
+def _insert_internal_todo_snapshot(messages: List[Dict[str, Any]], snapshot: str) -> List[Dict[str, Any]]:
+    """Insert preserved todos without making them the latest user message.
+
+    The snapshot is represented as a user-role message for provider
+    compatibility, but semantically it is internal metadata. Appending it after
+    the live turn makes it look like the newest user request and has caused
+    context-drift answers after compression. Place it immediately before the
+    latest real user message when one is present, so the user's actual request
+    remains the final user instruction in chronological focus.
+    """
+    snapshot_msg = {"role": "user", "content": snapshot}
+    out = list(messages)
+    for idx in range(len(out) - 1, -1, -1):
+        msg = out[idx]
+        if msg.get("role") == "user" and not _is_internal_context_message(msg):
+            out.insert(idx, snapshot_msg)
+            return out
+    out.append(snapshot_msg)
+    return out
+
+
 
 class _SafeWriter:
     """Transparent stdio wrapper that catches OSError/ValueError from broken pipes.
@@ -9647,7 +9696,7 @@ class AIAgent:
 
         todo_snapshot = self._todo_store.format_for_injection()
         if todo_snapshot:
-            compressed.append({"role": "user", "content": todo_snapshot})
+            compressed = _insert_internal_todo_snapshot(compressed, todo_snapshot)
 
         self._invalidate_system_prompt()
         new_system_prompt = self._build_system_prompt(system_message)

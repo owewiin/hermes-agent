@@ -595,6 +595,7 @@ def build_session_key(
     source: SessionSource,
     group_sessions_per_user: bool = True,
     thread_sessions_per_user: bool = False,
+    user_unified_sessions: bool = False,
 ) -> str:
     """Build a deterministic session key from a message source.
 
@@ -620,6 +621,13 @@ def build_session_key(
       - Without identifiers, messages fall back to one session per platform/chat_type.
     """
     platform = source.platform.value
+    participant_id_for_unified = source.user_id_alt or source.user_id
+    if user_unified_sessions and participant_id_for_unified and not source.thread_id:
+        unified_id = participant_id_for_unified
+        if source.platform == Platform.WHATSAPP:
+            unified_id = canonical_whatsapp_identifier(str(unified_id)) or unified_id
+        return f"agent:main:{platform}:user:{unified_id}"
+
     if source.chat_type == "dm":
         dm_chat_id = source.chat_id
         if source.platform == Platform.WHATSAPP:
@@ -741,6 +749,7 @@ class SessionStore:
             source,
             group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
             thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False),
+            user_unified_sessions=getattr(self.config, "user_unified_sessions", False),
         )
     
     def _is_session_expired(self, entry: SessionEntry) -> bool:
@@ -847,6 +856,31 @@ class SessionStore:
             self._ensure_loaded_locked()
             return len(self._entries) > 1
 
+    def _find_legacy_unified_entry_locked(self, source: SessionSource) -> Optional[SessionEntry]:
+        """Return the freshest legacy session compatible with unified-user mode."""
+        participant_id = source.user_id_alt or source.user_id
+        if not participant_id or source.thread_id:
+            return None
+
+        candidates: list[SessionEntry] = []
+        for entry in self._entries.values():
+            origin = entry.origin
+            if not origin or origin.platform != source.platform:
+                continue
+            if origin.thread_id:
+                continue
+            legacy_participant = origin.user_id_alt or origin.user_id
+            if legacy_participant != participant_id:
+                continue
+            if origin.chat_type not in {"dm", "group", "channel"}:
+                continue
+            candidates.append(entry)
+
+        if not candidates:
+            return None
+
+        return max(candidates, key=lambda entry: entry.updated_at)
+
     def get_or_create_session(
         self,
         source: SessionSource,
@@ -907,6 +941,26 @@ class SessionStore:
                 was_auto_reset = False
                 auto_reset_reason = None
                 reset_had_activity = False
+
+                legacy_entry = None
+                if (
+                    not force_new
+                    and getattr(self.config, "user_unified_sessions", False)
+                ):
+                    legacy_entry = self._find_legacy_unified_entry_locked(source)
+
+                if legacy_entry is not None:
+                    legacy_key = legacy_entry.session_key
+                    self._entries.pop(legacy_key, None)
+                    legacy_entry.session_key = session_key
+                    legacy_entry.updated_at = now
+                    legacy_entry.origin = source
+                    legacy_entry.display_name = source.chat_name
+                    legacy_entry.platform = source.platform
+                    legacy_entry.chat_type = source.chat_type
+                    self._entries[session_key] = legacy_entry
+                    self._save()
+                    return legacy_entry
 
             # Create new session
             session_id = f"{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"

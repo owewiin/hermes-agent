@@ -69,7 +69,9 @@ class TestFormatForInjection:
         assert "[>]" in text
         assert "Next" in text
         assert "Working" in text
-        assert "context compression" in text.lower()
+        assert "INTERNAL TODO SNAPSHOT" in text
+        assert "not a user request" in text
+        assert "latest real user message" in text
 
 
 class TestMergeMode:

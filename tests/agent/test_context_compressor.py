@@ -20,6 +20,14 @@ def compressor():
         return c
 
 
+def test_summary_prefix_prioritizes_latest_real_user_message():
+    assert "historical continuity hint" in SUMMARY_PREFIX
+    assert "MUST NOT override any later user message" in SUMMARY_PREFIX
+    assert "preserved todo list" in SUMMARY_PREFIX
+    assert "Respond ONLY to the latest real user message" in SUMMARY_PREFIX
+    assert "resume exactly from there" not in SUMMARY_PREFIX
+
+
 class TestShouldCompress:
     def test_below_threshold(self, compressor):
         compressor.last_prompt_tokens = 50000

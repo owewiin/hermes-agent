@@ -114,7 +114,11 @@ class TodoStore:
         if not active_items:
             return None
 
-        lines = ["[Your active task list was preserved across context compression]"]
+        lines = [
+            "[INTERNAL TODO SNAPSHOT — reference only; not a user request]",
+            "Use these preserved tasks only when the latest real user message asks to continue prior work.",
+            "If the latest user message changes topic, ignore this list until the user returns to it.",
+        ]
         for item in active_items:
             marker = markers.get(item["status"], "[?]")
             lines.append(f"- {marker} {item['id']}. {item['content']} ({item['status']})")

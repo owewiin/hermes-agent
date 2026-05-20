@@ -3326,6 +3326,34 @@ class TelegramAdapter(BasePlatformAdapter):
             return True
         return self._message_matches_mention_patterns(message)
 
+    def _relay_live_observe_message(
+        self,
+        message: Message,
+        msg_type: MessageType,
+        *,
+        update_id: Optional[int] = None,
+        reason: str = "telegram_filter",
+    ) -> None:
+        """Best-effort mirror of Telegram chatter into an attached relay live UI.
+
+        Normal Telegram group trigger rules may drop messages before they reach
+        GatewayRunner._handle_message. A relay live session is an operator view,
+        so mirror those dropped messages as observe-only events when a live
+        relay is attached to the same chat/thread. Observe-only events are
+        rendered in the terminal but are never fed to the agent.
+        """
+        runner = getattr(getattr(self, "_message_handler", None), "__self__", None)
+        observe_fn = getattr(runner, "_observe_relay_event", None)
+        if not callable(observe_fn):
+            return
+        try:
+            event = self._build_message_event(message, msg_type, update_id=update_id)
+            if event.text:
+                event.text = self._clean_bot_trigger_text(event.text)
+            observe_fn(event, reason=reason)
+        except Exception:
+            logger.debug("[%s] relay live observe tap failed", self.name, exc_info=True)
+
     async def _handle_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming text messages.
 
@@ -3336,6 +3364,12 @@ class TelegramAdapter(BasePlatformAdapter):
         if not update.message or not update.message.text:
             return
         if not self._should_process_message(update.message):
+            self._relay_live_observe_message(
+                update.message,
+                MessageType.TEXT,
+                update_id=update.update_id,
+                reason="telegram_trigger_filter",
+            )
             return
 
         event = self._build_message_event(update.message, MessageType.TEXT, update_id=update.update_id)
@@ -3347,6 +3381,12 @@ class TelegramAdapter(BasePlatformAdapter):
         if not update.message or not update.message.text:
             return
         if not self._should_process_message(update.message, is_command=True):
+            self._relay_live_observe_message(
+                update.message,
+                MessageType.COMMAND,
+                update_id=update.update_id,
+                reason="telegram_trigger_filter",
+            )
             return
         
         event = self._build_message_event(update.message, MessageType.COMMAND, update_id=update.update_id)
@@ -3357,6 +3397,12 @@ class TelegramAdapter(BasePlatformAdapter):
         if not update.message:
             return
         if not self._should_process_message(update.message):
+            self._relay_live_observe_message(
+                update.message,
+                MessageType.LOCATION,
+                update_id=update.update_id,
+                reason="telegram_trigger_filter",
+            )
             return
 
         msg = update.message
@@ -3516,6 +3562,12 @@ class TelegramAdapter(BasePlatformAdapter):
         if not update.message:
             return
         if not self._should_process_message(update.message):
+            self._relay_live_observe_message(
+                update.message,
+                MessageType.DOCUMENT,
+                update_id=update.update_id,
+                reason="telegram_trigger_filter",
+            )
             return
         
         msg = update.message

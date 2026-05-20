@@ -4,7 +4,7 @@ import json
 import pytest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
-from gateway.config import Platform, HomeChannel, GatewayConfig, PlatformConfig
+from gateway.config import Platform, HomeChannel, GatewayConfig, PlatformConfig, load_gateway_config
 from gateway.session import (
     SessionSource,
     SessionStore,
@@ -18,6 +18,18 @@ from gateway.session import (
 # canonical_whatsapp_identifier.  Keep the tests referencing the old name
 # working without duplicating the suite.
 normalize_whatsapp_identifier = canonical_whatsapp_identifier
+
+
+class TestGatewayConfigUserUnifiedSessions:
+    def test_load_gateway_config_reads_user_unified_sessions_from_yaml(self, tmp_path, monkeypatch):
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir(parents=True)
+        (hermes_home / "config.yaml").write_text("user_unified_sessions: true\n")
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+        config = load_gateway_config()
+
+        assert config.user_unified_sessions is True
 
 
 class TestSessionSourceRoundtrip:
@@ -1284,3 +1296,277 @@ class TestRewriteTranscriptPreservesReasoning:
             "before user",
             "before assistant",
         ]
+
+
+# User-unified session opt-in regression tests ported from live-continuity branch
+class TestUserUnifiedSessionsPorted:
+    @pytest.fixture()
+    def store(self, tmp_path):
+        config = GatewayConfig()
+        with patch("gateway.session.SessionStore._ensure_loaded"):
+            s = SessionStore(sessions_dir=tmp_path, config=config)
+        s._db = None
+        s._loaded = True
+        return s
+
+    def test_user_unified_sessions_can_merge_telegram_dm_and_group_for_same_user(self):
+        dm = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="5580604799",
+            chat_type="dm",
+            user_id="5580604799",
+            user_name="Okke Chee",
+        )
+        group = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="-1003886207440",
+            chat_type="group",
+            user_id="5580604799",
+            user_name="Okke Chee",
+        )
+
+        dm_key = build_session_key(dm, user_unified_sessions=True)
+        group_key = build_session_key(group, user_unified_sessions=True)
+
+        assert dm_key == "agent:main:telegram:user:5580604799"
+        assert group_key == dm_key
+
+    def test_user_unified_sessions_still_isolate_different_users(self):
+        first = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="5580604799",
+            chat_type="dm",
+            user_id="5580604799",
+        )
+        second = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="-1003886207440",
+            chat_type="group",
+            user_id="9999999999",
+        )
+
+        assert build_session_key(first, user_unified_sessions=True) == "agent:main:telegram:user:5580604799"
+        assert build_session_key(second, user_unified_sessions=True) == "agent:main:telegram:user:9999999999"
+        assert build_session_key(first, user_unified_sessions=True) != build_session_key(second, user_unified_sessions=True)
+
+    def test_user_unified_sessions_do_not_collapse_threads_by_default(self):
+        thread_source = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="-1003886207440",
+            chat_type="group",
+            user_id="5580604799",
+            thread_id="42",
+        )
+
+        assert build_session_key(thread_source, user_unified_sessions=True) == "agent:main:telegram:group:-1003886207440:42"
+
+    def test_store_uses_user_unified_sessions_when_enabled_in_config(self, store):
+        store.config.user_unified_sessions = True
+
+        dm = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="5580604799",
+            chat_type="dm",
+            user_id="5580604799",
+        )
+        group = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="-1003886207440",
+            chat_type="group",
+            user_id="5580604799",
+        )
+
+        dm_entry = store.get_or_create_session(dm)
+        group_entry = store.get_or_create_session(group)
+
+        assert dm_entry.session_key == "agent:main:telegram:user:5580604799"
+        assert group_entry.session_key == dm_entry.session_key
+        assert group_entry.session_id == dm_entry.session_id
+
+    def test_user_unified_sessions_reuse_existing_dm_session_when_turning_feature_on(self, store):
+        dm = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="5580604799",
+            chat_type="dm",
+            user_id="5580604799",
+        )
+        group = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="-1003886207440",
+            chat_type="group",
+            user_id="5580604799",
+        )
+
+        legacy_entry = store.get_or_create_session(dm)
+        store.config.user_unified_sessions = True
+
+        unified_entry = store.get_or_create_session(group)
+
+        assert unified_entry.session_key == "agent:main:telegram:user:5580604799"
+        assert unified_entry.session_id == legacy_entry.session_id
+
+    def test_user_unified_sessions_pick_most_recent_legacy_session(self, store):
+        dm = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="5580604799",
+            chat_type="dm",
+            user_id="5580604799",
+        )
+        group = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="-1003886207440",
+            chat_type="group",
+            user_id="5580604799",
+        )
+
+        older_entry = store.get_or_create_session(dm)
+        newer_entry = store.get_or_create_session(group)
+        older_entry.updated_at = older_entry.updated_at.replace(year=older_entry.updated_at.year - 1)
+        store._save()
+
+        store.config.user_unified_sessions = True
+
+        unified_entry = store.get_or_create_session(group)
+
+        assert unified_entry.session_key == "agent:main:telegram:user:5580604799"
+        assert unified_entry.session_id == newer_entry.session_id
+
+    def test_discord_group_includes_chat_id(self):
+        """Group/channel keys include chat_type and chat_id."""
+        source = SessionSource(
+            platform=Platform.DISCORD,
+            chat_id="guild-123",
+            chat_type="group",
+        )
+        key = build_session_key(source)
+        assert key == "agent:main:discord:group:guild-123"
+
+    def test_group_sessions_are_isolated_per_user_when_user_id_present(self):
+        first = SessionSource(
+            platform=Platform.DISCORD,
+            chat_id="guild-123",
+            chat_type="group",
+            user_id="alice",
+        )
+        second = SessionSource(
+            platform=Platform.DISCORD,
+            chat_id="guild-123",
+            chat_type="group",
+            user_id="bob",
+        )
+
+        assert build_session_key(first) == "agent:main:discord:group:guild-123:alice"
+        assert build_session_key(second) == "agent:main:discord:group:guild-123:bob"
+        assert build_session_key(first) != build_session_key(second)
+
+    def test_group_sessions_can_be_shared_when_isolation_disabled(self):
+        first = SessionSource(
+            platform=Platform.DISCORD,
+            chat_id="guild-123",
+            chat_type="group",
+            user_id="alice",
+        )
+        second = SessionSource(
+            platform=Platform.DISCORD,
+            chat_id="guild-123",
+            chat_type="group",
+            user_id="bob",
+        )
+
+        assert build_session_key(first, group_sessions_per_user=False) == "agent:main:discord:group:guild-123"
+        assert build_session_key(second, group_sessions_per_user=False) == "agent:main:discord:group:guild-123"
+
+    def test_group_thread_includes_thread_id(self):
+        """Forum-style threads need a distinct session key within one group."""
+        source = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="-1002285219667",
+            chat_type="group",
+            thread_id="17585",
+        )
+        key = build_session_key(source)
+        assert key == "agent:main:telegram:group:-1002285219667:17585"
+
+    def test_group_thread_sessions_are_shared_by_default(self):
+        """Threads default to shared sessions — user_id is NOT appended."""
+        alice = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="-1002285219667",
+            chat_type="group",
+            thread_id="17585",
+            user_id="alice",
+        )
+        bob = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="-1002285219667",
+            chat_type="group",
+            thread_id="17585",
+            user_id="bob",
+        )
+        assert build_session_key(alice) == "agent:main:telegram:group:-1002285219667:17585"
+        assert build_session_key(bob) == "agent:main:telegram:group:-1002285219667:17585"
+        assert build_session_key(alice) == build_session_key(bob)
+
+    def test_group_thread_sessions_can_be_isolated_per_user(self):
+        """thread_sessions_per_user=True restores per-user isolation in threads."""
+        source = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="-1002285219667",
+            chat_type="group",
+            thread_id="17585",
+            user_id="42",
+        )
+        key = build_session_key(source, thread_sessions_per_user=True)
+        assert key == "agent:main:telegram:group:-1002285219667:17585:42"
+
+    def test_non_thread_group_sessions_still_isolated_per_user(self):
+        """Regular group messages (no thread_id) remain per-user by default."""
+        alice = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="-1002285219667",
+            chat_type="group",
+            user_id="alice",
+        )
+        bob = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="-1002285219667",
+            chat_type="group",
+            user_id="bob",
+        )
+        assert build_session_key(alice) == "agent:main:telegram:group:-1002285219667:alice"
+        assert build_session_key(bob) == "agent:main:telegram:group:-1002285219667:bob"
+        assert build_session_key(alice) != build_session_key(bob)
+
+    def test_discord_thread_sessions_shared_by_default(self):
+        """Discord threads are shared across participants by default."""
+        alice = SessionSource(
+            platform=Platform.DISCORD,
+            chat_id="guild-123",
+            chat_type="thread",
+            thread_id="thread-456",
+            user_id="alice",
+        )
+        bob = SessionSource(
+            platform=Platform.DISCORD,
+            chat_id="guild-123",
+            chat_type="thread",
+            thread_id="thread-456",
+            user_id="bob",
+        )
+        assert build_session_key(alice) == build_session_key(bob)
+        assert "alice" not in build_session_key(alice)
+        assert "bob" not in build_session_key(bob)
+
+    def test_dm_thread_sessions_not_affected(self):
+        """DM threads use their own keying logic and are not affected."""
+        source = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="99",
+            chat_type="dm",
+            thread_id="topic-1",
+            user_id="42",
+        )
+        key = build_session_key(source)
+        # DM logic: chat_id + thread_id, user_id never included
+        assert key == "agent:main:telegram:dm:99:topic-1"
+
